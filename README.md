@@ -53,6 +53,7 @@ Up to 8 networks (`kMaxSavedNetworks`) are stored, each with its own latitude / 
 
 - **Join and save** — **Configure WiFi** in the portal. The network is saved once it connects, so a mistyped password does not replace a working network
 - **Manage** — **Saved networks** in the portal menu (`/networks`): change a location, forget a network, or add one that is not in range yet
+- **Hidden networks** — type the SSID exactly (case-sensitive) in **Configure WiFi** or **Saved networks**; joining can take a few seconds longer
 - **Full list** — saving another network drops the least recently used one
 - **Updating from older firmware** — the existing network and location are imported on first boot
 
@@ -62,9 +63,9 @@ At boot, and after losing the connection:
 flowchart TD
   A[Scan] --> B[Try saved networks in range,<br/>strongest first]
   B -->|connected| R[Use that network's location,<br/>show radar]
-  B -->|none| C[Try the others, most recently used first<br/>they may be hidden]
+  B -->|none| C[Try the others, most recently used first<br/>they may be hidden: search up to 3 times each]
   C -->|connected| R
-  C -->|none| D{45 s passed?}
+  C -->|none| D{Scanned twice and<br/>45 s passed?}
   D -->|no| A
   D -->|yes, at boot| P[Open setup portal]
   D -->|yes, connection lost| W[Wait, then retry] --> A
@@ -218,12 +219,23 @@ pio run -t merge -e supermini
 
 Put the board in download mode (hold **BOOT**, tap **RESET**), then flash with Chrome/Edge over USB.
 
+### Upgrading without losing settings
+
+| Method | Saved networks and locations | Range, units, runways |
+|--------|------------------------------|-----------------------|
+| `pio run -t upload` | Kept | Kept |
+| App only: `firmware.bin` / release `-update.bin` at **0x10000** | Kept | Kept |
+| Merged image at **0x0** | Kept if the installed firmware already has the `settings` partition | Reset |
+| Any method with **Erase flash** | Erased | Erased |
+
+Saved networks live in the `settings` partition, beyond the end of the merged image. Firmware without that partition keeps them in `nvs`, which a merged image overwrites: upgrade it once with one of the first two methods. `pio run -t upload` also installs the new partition table, and the list moves over on the next boot.
+
 ### CI and releases (GitHub Actions)
 
 | Workflow | When | Output |
 |----------|------|--------|
 | [Build](.github/workflows/build.yml) | Push / PR to `main` | Artifact `plane-radar-supermini` (merged + split `.bin` files, ~90 days) |
-| [Release](.github/workflows/release.yml) | Git tag `v*` (e.g. `v1.0.0`) | GitHub Release asset `plane-radar-v1.0.0.bin` + `.sha256` |
+| [Release](.github/workflows/release.yml) | Git tag `v*` (e.g. `v1.0.0`) | GitHub Release assets `plane-radar-v1.0.0.bin` (merged) and `plane-radar-v1.0.0-update.bin` (app only), each with `.sha256` |
 
 To ship a version users can download:
 
@@ -232,7 +244,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-The release workflow builds firmware in CI and attaches the merged image to the release. Download from **Releases** on GitHub, then flash at **0x0** (ESP32-C3, 4 MB).
+The release workflow builds firmware in CI and attaches the merged image to the release. Download from **Releases** on GitHub, then flash at **0x0** for a new device (ESP32-C3, 4 MB), or see [upgrading](#upgrading-without-losing-settings).
 
 ## Dependencies
 

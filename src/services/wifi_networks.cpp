@@ -2,10 +2,13 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
+#include <nvs_flash.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "config.h"
 
@@ -15,7 +18,11 @@ namespace {
 
 constexpr char kPrefsNamespace[] = "wifinets";
 constexpr char kPrefsListKey[] = "list";
-/** Bump when Network changes layout; lists with another version are ignored. */
+/** NVS partition beyond the merged firmware image, so that flashing one at 0x0
+ *  keeps the list (see partitions/plane_radar.csv). */
+constexpr char kSettingsPartition[] = "settings";
+/** Bump when Network changes layout, and convert older lists in readList(): lists
+ *  with an unknown version are ignored, which loses the user's networks. */
 constexpr uint8_t kListVersion = 1;
 
 /** NVS blob: header plus the first `count` networks. */
@@ -25,7 +32,16 @@ struct StoredList {
   Network networks[config::kMaxSavedNetworks];
 };
 
+// Lists written by released firmware have exactly this layout.
+static_assert(kListVersion == 1 && offsetof(StoredList, networks) == 8 &&
+                  sizeof(Network) == 120 && offsetof(Network, password) == 33 &&
+                  offsetof(Network, lat) == 104 && offsetof(Network, lon) == 112,
+              "Saved network layout changed: convert existing lists in readList()");
+
 StoredList s_list = {kListVersion, 0, {}};
+/** kSettingsPartition, or nullptr for the default NVS partition when only the app
+ *  was updated and the partition table is still an older one. */
+const char* s_partition = nullptr;
 bool s_has_stored_list = false;
 
 size_t storedSize(size_t count) {
@@ -34,7 +50,7 @@ size_t storedSize(size_t count) {
 
 bool persist() {
   Preferences prefs;
-  if (!prefs.begin(kPrefsNamespace, false)) {
+  if (!prefs.begin(kPrefsNamespace, false, s_partition)) {
     Serial.println("Saved networks: NVS open failed");
     return false;
   }
@@ -54,28 +70,64 @@ void moveToFront(size_t index) {
               s_list.networks + index + 1);
 }
 
+bool initSettingsPartition() {
+  esp_err_t err = nvs_flash_init_partition(kSettingsPartition);
+  if (err == ESP_ERR_NVS_NO_FREE_PAGES) {
+    // Not formatted as NVS yet: this area belonged to another partition before.
+    nvs_flash_erase_partition(kSettingsPartition);
+    err = nvs_flash_init_partition(kSettingsPartition);
+  }
+  return err == ESP_OK;
+}
+
+/** Load s_list from an NVS partition (nullptr = default). */
+bool readList(const char* partition) {
+  Preferences prefs;
+  if (!prefs.begin(kPrefsNamespace, true, partition)) {
+    return false;  // namespace does not exist yet
+  }
+  // Sized by what is stored: the list may come from a build with a larger
+  // kMaxSavedNetworks.
+  std::vector<uint8_t> data(
+      prefs.isKey(kPrefsListKey) ? prefs.getBytesLength(kPrefsListKey) : 0);
+  const size_t size =
+      data.empty() ? 0 : prefs.getBytes(kPrefsListKey, data.data(), data.size());
+  prefs.end();
+
+  if (size < storedSize(0) || size != data.size() ||
+      data[offsetof(StoredList, version)] != kListVersion ||
+      size != storedSize(data[offsetof(StoredList, count)])) {
+    return false;
+  }
+  s_list = {kListVersion, 0, {}};
+  // Most recently used first, so the ones that do not fit are the oldest.
+  s_list.count = static_cast<uint8_t>(std::min<size_t>(
+      data[offsetof(StoredList, count)], config::kMaxSavedNetworks));
+  memcpy(s_list.networks, data.data() + offsetof(StoredList, networks),
+         s_list.count * sizeof(Network));
+  return true;
+}
+
 }  // namespace
 
 void init() {
   s_list = {kListVersion, 0, {}};
-  s_has_stored_list = false;
+  s_partition = initSettingsPartition() ? kSettingsPartition : nullptr;
+  s_has_stored_list = readList(s_partition);
 
-  Preferences prefs;
-  if (!prefs.begin(kPrefsNamespace, true)) {
-    return;  // namespace does not exist yet
+  if (!s_has_stored_list && s_partition != nullptr && readList(nullptr)) {
+    s_has_stored_list = true;
+    // Remove the old copy only once the new one reads back.
+    if (persist() && readList(s_partition)) {
+      Preferences prefs;
+      if (prefs.begin(kPrefsNamespace, false)) {
+        prefs.remove(kPrefsListKey);
+        prefs.end();
+      }
+      Serial.println("Saved networks moved to the settings partition");
+    }
   }
-  const size_t size = prefs.isKey(kPrefsListKey)
-                          ? prefs.getBytes(kPrefsListKey, &s_list, sizeof(s_list))
-                          : 0;
-  prefs.end();
-
-  if (size < storedSize(0) || s_list.version != kListVersion ||
-      s_list.count > config::kMaxSavedNetworks ||
-      size != storedSize(s_list.count)) {
-    s_list = {kListVersion, 0, {}};
-    return;
-  }
-  s_has_stored_list = true;
+  Serial.printf("Saved networks: %u\n", static_cast<unsigned>(s_list.count));
 }
 
 bool hasStoredList() { return s_has_stored_list; }
