@@ -189,11 +189,21 @@ void onPortalParamsSaved() {
   }
 }
 
+/** True when the current connection was made with the pending network's
+ *  credentials, not with ones saved earlier for the same SSID. */
+bool connectedWithPending() {
+  wifi_config_t conf = {};
+  return s_pending.active && s_pending.ssid == WiFi.SSID() &&
+         esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK &&
+         strncmp(reinterpret_cast<const char*>(conf.sta.password),
+                 s_pending.password.c_str(), sizeof(conf.sta.password)) == 0;
+}
+
 /** Save a pending portal network once it is up, then use the connected network's
  *  location. */
 void onNetworkConnected() {
   const String ssid = WiFi.SSID();
-  if (s_pending.active && s_pending.ssid == ssid) {
+  if (connectedWithPending()) {
     networks::save(ssid.c_str(), s_pending.password.c_str(), s_pending.lat,
                    s_pending.lon);
   }
