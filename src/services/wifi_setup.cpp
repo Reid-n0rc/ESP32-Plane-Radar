@@ -71,6 +71,7 @@ void ensureWifiManager();
 void startLanWebPortal();
 void stopLanWebPortal();
 bool wifiLinkUp();
+void onStaConnected(WiFiEvent_t event, WiFiEventInfo_t info);
 void onStaDisconnected(WiFiEvent_t event, WiFiEventInfo_t info);
 
 namespace networks = services::wifi_networks;
@@ -85,6 +86,23 @@ struct PendingNetwork {
   double lon;
 };
 PendingNetwork s_pending = {};
+
+/** Credentials the current link was made with, copied when it associates. Used
+ *  instead of WiFi.SSID(), which reports what the access point announces and so
+ *  cannot be relied on for a hidden network. */
+struct LinkCredentials {
+  char ssid[networks::kMaxSsidLen + 1];
+  char password[networks::kMaxPasswordLen + 1];
+};
+LinkCredentials s_link = {};
+portMUX_TYPE s_link_mux = portMUX_INITIALIZER_UNLOCKED;
+
+LinkCredentials linkCredentials() {
+  portENTER_CRITICAL(&s_link_mux);
+  const LinkCredentials link = s_link;
+  portEXIT_CRITICAL(&s_link_mux);
+  return link;
+}
 
 constexpr int kCoordParamLen = 20;
 constexpr char kCoordInputAttrs[] =
@@ -135,7 +153,7 @@ void onPortalParamsSaved() {
   // WiFiManager's form fields: s = SSID, p = password.
   const String form_s = s_wm.server->arg("s");
   const String form_p = s_wm.server->arg("p");
-  const String connected = wifiLinkUp() ? WiFi.SSID() : String();
+  const String connected = wifiConnectedSsid();
   // Like WiFiManager, take a password without SSID as a new password for the last
   // network tried. With neither, the form edits the current network.
   String ssid = form_s;
@@ -192,17 +210,15 @@ void onPortalParamsSaved() {
 /** True when the current connection was made with the pending network's
  *  credentials, not with ones saved earlier for the same SSID. */
 bool connectedWithPending() {
-  wifi_config_t conf = {};
-  return s_pending.active && s_pending.ssid == WiFi.SSID() &&
-         esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK &&
-         strncmp(reinterpret_cast<const char*>(conf.sta.password),
-                 s_pending.password.c_str(), sizeof(conf.sta.password)) == 0;
+  const LinkCredentials link = linkCredentials();
+  return s_pending.active && s_pending.ssid == link.ssid &&
+         s_pending.password == link.password;
 }
 
 /** Save a pending portal network once it is up, then use the connected network's
  *  location. */
 void onNetworkConnected() {
-  const String ssid = WiFi.SSID();
+  const String ssid = linkCredentials().ssid;
   if (connectedWithPending()) {
     networks::save(ssid.c_str(), s_pending.password.c_str(), s_pending.lat,
                    s_pending.lon);
@@ -223,7 +239,7 @@ void onNetworkConnected() {
 /** The saved networks page edited the list; pick up a new current location. */
 void onSavedNetworksChanged() {
   if (wifiLinkUp()) {
-    const int index = networks::find(WiFi.SSID().c_str());
+    const int index = networks::find(wifiConnectedSsid().c_str());
     if (index >= 0) {
       services::location::set(networks::at(index).lat, networks::at(index).lon);
     }
@@ -367,6 +383,10 @@ void ensureWifiManager() {
   s_wm.setAPStaticIPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1),
                            IPAddress(255, 255, 255, 0));
   s_wm.setHostname(config::kPortalHostname);
+  // By default WiFiManager gives up the first time the network is not found, which
+  // is common for a hidden one.
+  s_wm.setSaveConnectTimeout(config::kWifiConnectAttemptMs / 1000);
+  s_wm.setConnectRetries(config::kWifiPortalConnectTries);
   s_wm.setAPCallback(onConfigPortalApStarted);
   s_wm.setSaveConfigCallback(onNetworkConnected);
   s_wm.setWebServerCallback([]() {
@@ -378,6 +398,7 @@ void ensureWifiManager() {
   // WiFiManager's erase only knows the ESP-IDF config, not the saved networks.
   s_wm.setShowInfoErase(false);
   attachPortalParams(s_wm);
+  WiFi.onEvent(onStaConnected, ARDUINO_EVENT_WIFI_STA_CONNECTED);
   WiFi.onEvent(onStaDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   s_wm_configured = true;
 }
@@ -411,12 +432,27 @@ void stopLanWebPortal() {
 #endif
 }
 
-/** Set from the WiFi event task when the network being joined is not in range. */
-volatile bool s_ap_not_found = false;
+/** Counted in the WiFi event task: searches that did not find the network being
+ *  joined. */
+volatile uint8_t s_ap_misses = 0;
+
+void onStaConnected(WiFiEvent_t, WiFiEventInfo_t) {
+  wifi_config_t conf = {};
+  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) {
+    return;
+  }
+  // The ESP-IDF fields have no room for a NUL at maximum length.
+  LinkCredentials link = {};
+  memcpy(link.ssid, conf.sta.ssid, sizeof(conf.sta.ssid));
+  memcpy(link.password, conf.sta.password, sizeof(conf.sta.password));
+  portENTER_CRITICAL(&s_link_mux);
+  s_link = link;
+  portEXIT_CRITICAL(&s_link_mux);
+}
 
 void onStaDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
   if (info.wifi_sta_disconnected.reason == WIFI_REASON_NO_AP_FOUND) {
-    s_ap_not_found = true;
+    s_ap_misses = s_ap_misses + 1;
   }
 }
 
@@ -462,10 +498,14 @@ void scanSavedNetworks(int* rssi) {
   WiFi.scanDelete();
 }
 
-bool tryConnectWithUi(const networks::Network& network) {
-  Serial.printf("WiFi trying %s\n", network.ssid);
+bool tryConnectWithUi(const networks::Network& network, int rssi) {
+  if (rssi == networks::kNotSeen) {
+    Serial.printf("WiFi trying %s (not in scan, may be hidden)\n", network.ssid);
+  } else {
+    Serial.printf("WiFi trying %s (%d dBm)\n", network.ssid, rssi);
+  }
   statusScreenConnectingBegin(network.ssid);
-  s_ap_not_found = false;
+  s_ap_misses = 0;
   WiFi.setAutoReconnect(true);  // retries transient failures during the wait
   WiFi.begin(network.ssid, network.password);
 
@@ -474,8 +514,12 @@ bool tryConnectWithUi(const networks::Network& network) {
     if (wifiLinkUp()) {
       return true;
     }
-    if (s_ap_not_found) {
-      return false;  // do not wait out the timeout, try the next network
+    // A hidden network only shows up when it answers a probe for its name, and one
+    // search easily misses that: let auto-reconnect search again before moving on.
+    // With no other network to try, use the whole timeout.
+    if (networks::count() > 1 && s_ap_misses >= config::kWifiMaxApMisses) {
+      Serial.printf("WiFi %s not found\n", network.ssid);
+      return false;
     }
     connectingTick();
   }
@@ -489,10 +533,12 @@ bool connectSavedNetwork() {
   }
 
   // Keep rescanning for a while: after a power cut the router boots slower than
-  // this device does.
+  // this device does. Always rescan at least once, even if searching for many
+  // absent networks used up the time.
   constexpr unsigned long kGiveUpMs =
       config::kWifiConnectAttempts * config::kWifiConnectAttemptMs;
   const unsigned long start_ms = millis();
+  uint8_t rounds = 0;
   restartSta();
   do {
     statusScreenConnectingBegin("network");
@@ -503,13 +549,13 @@ bool connectSavedNetwork() {
     networks::connectOrder(rssi, order);
 
     for (size_t i = 0; i < networks::count(); ++i) {
-      if (tryConnectWithUi(networks::at(order[i]))) {
+      if (tryConnectWithUi(networks::at(order[i]), rssi[order[i]])) {
         onNetworkConnected();
         return true;
       }
       restartSta();
     }
-  } while (millis() - start_ms < kGiveUpMs);
+  } while (++rounds < 2 || millis() - start_ms < kGiveUpMs);
 
   return false;
 }
@@ -534,6 +580,10 @@ bool openConfigPortal() {
 }
 
 }  // namespace
+
+String wifiConnectedSsid() {
+  return wifiLinkUp() ? String(linkCredentials().ssid) : String();
+}
 
 bool wifiShowsSetupScreenOnBoot() {
   if (s_force_config_portal) {
@@ -633,7 +683,7 @@ bool wifiSetupConnect() {
     Serial.println("Opening WiFi setup portal (after reset)");
     if (openConfigPortal() && wifiLinkUp()) {
       WiFi.setAutoReconnect(true);
-      Serial.printf("Connected: %s  IP %s\n", WiFi.SSID().c_str(),
+      Serial.printf("Connected: %s  IP %s\n", wifiConnectedSsid().c_str(),
                     WiFi.localIP().toString().c_str());
       return true;
     }
@@ -647,14 +697,14 @@ bool wifiSetupConnect() {
 
   if (wifiLinkUp()) {
     WiFi.setAutoReconnect(true);
-    Serial.printf("Connected: %s  IP %s\n", WiFi.SSID().c_str(),
+    Serial.printf("Connected: %s  IP %s\n", wifiConnectedSsid().c_str(),
                   WiFi.localIP().toString().c_str());
     return true;
   }
 
   if (connectSavedNetwork()) {
     WiFi.setAutoReconnect(true);
-    Serial.printf("Connected: %s  IP %s\n", WiFi.SSID().c_str(),
+    Serial.printf("Connected: %s  IP %s\n", wifiConnectedSsid().c_str(),
                   WiFi.localIP().toString().c_str());
     return true;
   }
@@ -667,7 +717,7 @@ bool wifiSetupConnect() {
 
   if (openConfigPortal() && wifiLinkUp()) {
     WiFi.setAutoReconnect(true);
-    Serial.printf("Connected: %s  IP %s\n", WiFi.SSID().c_str(),
+    Serial.printf("Connected: %s  IP %s\n", wifiConnectedSsid().c_str(),
                   WiFi.localIP().toString().c_str());
     return true;
   }

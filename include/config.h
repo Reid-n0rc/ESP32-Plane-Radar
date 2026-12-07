@@ -23,6 +23,11 @@ constexpr size_t kMaxSavedNetworks = 8;
 constexpr unsigned long kWifiConnectAttemptMs = 15000;
 constexpr uint8_t kWifiConnectAttempts = 3;
 constexpr unsigned long kWifiScanTimeoutMs = 10000;
+/** Failed searches for one network before trying the next. Hidden networks often
+ *  need more than one. */
+constexpr uint8_t kWifiMaxApMisses = 3;
+/** Connect tries, kWifiConnectAttemptMs each, for a network entered in the portal. */
+constexpr uint8_t kWifiPortalConnectTries = 2;
 constexpr unsigned long kWifiPortalTimeoutSec = 0;  // 0 = no timeout while configuring
 constexpr unsigned long kWifiConnectingFrameMs = 50;
 /** Wait after disconnect before reconnecting (avoids portal on brief drops). */

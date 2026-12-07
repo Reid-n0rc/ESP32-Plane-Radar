@@ -8,6 +8,7 @@
 
 #include "config.h"
 #include "services/radar_location.h"
+#include "services/wifi_setup.h"
 #include "services/wifi_networks.h"
 
 namespace services::wifi_networks {
@@ -106,8 +107,7 @@ void appendLocationInputs(String& page, const char* lat, const char* lon) {
 }
 
 void sendPage(WebServer& server) {
-  const String connected =
-      WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String();
+  const String connected = wifiConnectedSsid();
 
   String page;
   page.reserve(2048 + count() * 1024);
