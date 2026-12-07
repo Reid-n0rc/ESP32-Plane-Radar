@@ -3,8 +3,10 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include <Preferences.h>
 #include <esp_system.h>
@@ -16,6 +18,8 @@
 
 #include "config.h"
 #include "services/radar_location.h"
+#include "services/wifi_networks.h"
+#include "services/wifi_networks_page.h"
 #include "ui/radar_range.h"
 #include "ui/status_screens.h"
 
@@ -67,14 +71,28 @@ void ensureWifiManager();
 void startLanWebPortal();
 void stopLanWebPortal();
 bool wifiLinkUp();
+void onStaDisconnected(WiFiEvent_t event, WiFiEventInfo_t info);
+
+namespace networks = services::wifi_networks;
+
+/** Network submitted in the portal; saved only once it has connected, so a typo
+ *  never replaces working credentials. */
+struct PendingNetwork {
+  bool active;
+  String ssid;
+  String password;
+  double lat;
+  double lon;
+};
+PendingNetwork s_pending = {};
 
 constexpr int kCoordParamLen = 20;
 constexpr char kCoordInputAttrs[] =
     " type=\"number\" step=\"0.000001\"";
 
-WiFiManagerParameter s_param_lat("radar_lat", "Latitude (deg)", "0",
+WiFiManagerParameter s_param_lat("radar_lat", "Latitude for this network (deg)", "0",
                                 kCoordParamLen, kCoordInputAttrs);
-WiFiManagerParameter s_param_lon("radar_lon", "Longitude (deg)", "0",
+WiFiManagerParameter s_param_lon("radar_lon", "Longitude for this network (deg)", "0",
                                 kCoordParamLen, kCoordInputAttrs);
 
 char s_miles_checkbox_attrs[32] = "type=\"checkbox\"";
@@ -85,13 +103,19 @@ char s_runways_checkbox_attrs[32] = "type=\"checkbox\"";
 WiFiManagerParameter s_param_runways("show_runways", "Show airport runways", "T", 2,
                                      s_runways_checkbox_attrs, WFM_LABEL_AFTER);
 
-void refreshPortalParamValues() {
-  char lat_buf[kCoordParamLen + 1];
-  char lon_buf[kCoordParamLen + 1];
-  snprintf(lat_buf, sizeof(lat_buf), "%.6f", services::location::lat());
-  snprintf(lon_buf, sizeof(lon_buf), "%.6f", services::location::lon());
-  s_param_lat.setValue(lat_buf, kCoordParamLen);
-  s_param_lon.setValue(lon_buf, kCoordParamLen);
+/** Location the form was last filled with, to tell whether the user edited it. */
+char s_prefilled_lat[kCoordParamLen + 1];
+char s_prefilled_lon[kCoordParamLen + 1];
+
+void refreshPortalParamValues(bool show_location, double lat, double lon) {
+  s_prefilled_lat[0] = '\0';
+  s_prefilled_lon[0] = '\0';
+  if (show_location) {
+    snprintf(s_prefilled_lat, sizeof(s_prefilled_lat), "%.6f", lat);
+    snprintf(s_prefilled_lon, sizeof(s_prefilled_lon), "%.6f", lon);
+  }
+  s_param_lat.setValue(s_prefilled_lat, kCoordParamLen);
+  s_param_lon.setValue(s_prefilled_lon, kCoordParamLen);
   snprintf(s_miles_checkbox_attrs, sizeof(s_miles_checkbox_attrs), "type=\"checkbox\"%s",
            ui::radar::useMiles() ? " checked" : "");
   s_param_miles.setValue("T", 2);
@@ -100,14 +124,100 @@ void refreshPortalParamValues() {
   s_param_runways.setValue("T", 2);
 }
 
+/** The setup AP opens away from saved networks, where the last location is wrong:
+ *  leave the fields empty there. */
+void refreshPortalParamValues() {
+  refreshPortalParamValues(wifiLinkUp(), services::location::lat(),
+                           services::location::lon());
+}
+
 void onPortalParamsSaved() {
-  if (!services::location::saveFromStrings(s_param_lat.getValue(),
-                                           s_param_lon.getValue())) {
-    Serial.println("Invalid lat/lon in portal — keeping previous location");
+  // WiFiManager's form fields: s = SSID, p = password.
+  const String form_s = s_wm.server->arg("s");
+  const String form_p = s_wm.server->arg("p");
+  const String connected = wifiLinkUp() ? WiFi.SSID() : String();
+  // Like WiFiManager, take a password without SSID as a new password for the last
+  // network tried. With neither, the form edits the current network.
+  String ssid = form_s;
+  if (ssid.length() == 0) {
+    ssid = form_p.length() > 0 ? s_wm.getWiFiSSID() : connected;
   }
+  const int saved = networks::find(ssid.c_str());
+
+  double lat = services::location::lat();
+  double lon = services::location::lon();
+  const bool valid = services::location::parse(s_param_lat.getValue(),
+                                               s_param_lon.getValue(), &lat, &lon);
+  if (!valid) {
+    Serial.println("No valid lat/lon in portal — using saved or default location");
+  }
+  // Rejoining another saved network must not give it the prefilled location of
+  // the current one.
+  const bool edited = strcmp(s_param_lat.getValue(), s_prefilled_lat) != 0 ||
+                      strcmp(s_param_lon.getValue(), s_prefilled_lon) != 0;
+  const double form_lat = lat;
+  const double form_lon = lon;
+  if (saved >= 0 && ssid != connected && (!valid || !edited)) {
+    lat = networks::at(saved).lat;
+    lon = networks::at(saved).lon;
+  } else if (saved < 0 && ssid != connected && !valid) {
+    // Nor does a new network inherit it: it is most likely somewhere else.
+    lat = config::kDefaultRadarLat;
+    lon = config::kDefaultRadarLon;
+  }
+
+  if (saved >= 0) {
+    networks::setLocation(ssid.c_str(), lat, lon);
+  }
+  if (ssid == connected) {
+    services::location::set(lat, lon);
+  }
+
+  s_pending = {};
+  if (ssid.length() > 0 && (form_s.length() > 0 || form_p.length() > 0)) {
+    s_pending = {true, ssid, form_p, lat, lon};
+  }
+
   ui::radar::saveMilesFromPortal(s_param_miles.getValue());
   ui::radar::saveRunwaysFromPortal(s_param_runways.getValue());
 
+  // Show what was submitted, so a failed connect does not lose the location.
+  if (valid) {
+    refreshPortalParamValues(true, form_lat, form_lon);
+  } else {
+    refreshPortalParamValues();
+  }
+}
+
+/** Save a pending portal network once it is up, then use the connected network's
+ *  location. */
+void onNetworkConnected() {
+  const String ssid = WiFi.SSID();
+  if (s_pending.active && s_pending.ssid == ssid) {
+    networks::save(ssid.c_str(), s_pending.password.c_str(), s_pending.lat,
+                   s_pending.lon);
+  }
+  s_pending = {};
+
+  const int index = networks::find(ssid.c_str());
+  if (index >= 0) {
+    services::location::set(networks::at(index).lat, networks::at(index).lon);
+    networks::markUsed(ssid.c_str());
+  } else {
+    // Not saved, so its location is unknown; do not keep the previous network's.
+    services::location::set(config::kDefaultRadarLat, config::kDefaultRadarLon);
+  }
+  refreshPortalParamValues();
+}
+
+/** The saved networks page edited the list; pick up a new current location. */
+void onSavedNetworksChanged() {
+  if (wifiLinkUp()) {
+    const int index = networks::find(WiFi.SSID().c_str());
+    if (index >= 0) {
+      services::location::set(networks::at(index).lat, networks::at(index).lon);
+    }
+  }
   refreshPortalParamValues();
 }
 
@@ -158,7 +268,15 @@ bool consumeForceConfigPortal() {
   return true;
 }
 
-bool storedWifiCredentials() {
+bool storedWifiCredentials() { return networks::count() > 0; }
+
+/** Firmware before multi-network support stored one network in the ESP-IDF Wi-Fi
+ *  config; carry it over together with the saved location. */
+void importLegacyCredentials() {
+  if (networks::hasStoredList()) {
+    return;
+  }
+
   wifi_mode_t mode = WIFI_MODE_NULL;
   if (esp_wifi_get_mode(&mode) != ESP_OK || mode == WIFI_MODE_NULL) {
     WiFi.mode(WIFI_STA);
@@ -166,10 +284,22 @@ bool storedWifiCredentials() {
   }
 
   wifi_config_t conf = {};
-  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) {
-    return false;
+  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK ||
+      conf.sta.ssid[0] == '\0') {
+    return;
   }
-  return conf.sta.ssid[0] != '\0';
+
+  // ESP-IDF stores the SSID in a fixed 32-byte field. A maximum-length
+  // SSID has no room for a trailing NUL, so copy it to a larger buffer
+  // that stays terminated.
+  char ssid[sizeof(conf.sta.ssid) + 1] = {};
+  memcpy(ssid, conf.sta.ssid, sizeof(conf.sta.ssid));
+  char password[sizeof(conf.sta.password) + 1] = {};
+  memcpy(password, conf.sta.password, sizeof(conf.sta.password));
+
+  Serial.println("Importing WiFi network saved by older firmware");
+  networks::save(ssid, password, services::location::lat(),
+                 services::location::lon());
 }
 
 void eraseWifiCredentials() {
@@ -178,6 +308,7 @@ void eraseWifiCredentials() {
   WiFi.mode(WIFI_OFF);
   delay(100);
 
+  networks::clear();
   ensureWifiManager();
   WiFi.persistent(true);
   s_wm.resetSettings();
@@ -194,7 +325,7 @@ void resetWifiCredentials() {
   eraseWifiCredentials();
   services::location::clear();
   ui::radar::unitsReset();
-  Serial.println("WiFi credentials, location, and units cleared");
+  Serial.println("WiFi networks, locations, and units cleared");
 }
 
 void onConfigPortalApStarted(WiFiManager*) {
@@ -227,7 +358,17 @@ void ensureWifiManager() {
                            IPAddress(255, 255, 255, 0));
   s_wm.setHostname(config::kPortalHostname);
   s_wm.setAPCallback(onConfigPortalApStarted);
+  s_wm.setSaveConfigCallback(onNetworkConnected);
+  s_wm.setWebServerCallback([]() {
+    networks::registerPage(*s_wm.server, onSavedNetworksChanged);
+  });
+  std::vector<const char*> menu = {"wifi", "custom", "info", "exit", "sep", "update"};
+  s_wm.setMenu(menu);
+  s_wm.setCustomMenuHTML(networks::kPageMenuHtml);
+  // WiFiManager's erase only knows the ESP-IDF config, not the saved networks.
+  s_wm.setShowInfoErase(false);
   attachPortalParams(s_wm);
+  WiFi.onEvent(onStaDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   s_wm_configured = true;
 }
 
@@ -236,7 +377,7 @@ void startLanWebPortal() {
       s_wm.getConfigPortalActive()) {
     return;
   }
-  refreshPortalParamValues();
+  onNetworkConnected();
   WiFi.mode(WIFI_STA);
   s_wm.setConfigPortalBlocking(false);
 #ifdef WM_MDNS
@@ -260,95 +401,107 @@ void stopLanWebPortal() {
 #endif
 }
 
-void prepareSta() {
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(WIFI_PS_NONE);
-  WiFi.setAutoReconnect(true);
-}
+/** Set from the WiFi event task when the network being joined is not in range. */
+volatile bool s_ap_not_found = false;
 
-void startStaConnect(const String& ssid, const String& pass) {
-  prepareSta();
-  if (ssid.length() > 0) {
-    WiFi.begin(ssid.c_str(), pass.c_str());
-  } else {
-    WiFi.begin();
+void onStaDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
+  if (info.wifi_sta_disconnected.reason == WIFI_REASON_NO_AP_FOUND) {
+    s_ap_not_found = true;
   }
 }
 
-bool waitForLinkWithUi(const char* ssid_for_ui, unsigned long attempt_ms) {
-  const unsigned long deadline = millis() + attempt_ms;
-  while (millis() < deadline) {
+/** Restart the radio in STA mode, dropping any connection attempt in progress. */
+void restartSta() {
+  WiFi.setAutoReconnect(false);  // would keep retrying the previous network
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  delay(400);
+  WiFi.mode(WIFI_STA);
+  delay(50);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);  // needs a started interface
+  WiFi.setSleep(WIFI_PS_NONE);
+}
+
+void connectingTick() {
+  bootButtonPollLongPress();
+  statusScreenConnectingTick();
+  delay(config::kWifiConnectingFrameMs);
+}
+
+/** Scan and fill rssi[] with the strongest signal of each saved network. */
+void scanSavedNetworks(int* rssi) {
+  std::fill(rssi, rssi + networks::count(), networks::kNotSeen);
+
+  // scanComplete() reports failure after 6 s, but a full scan can take slightly
+  // longer and still delivers its results, so wait on our own timeout.
+  const unsigned long start_ms = millis();
+  int16_t found = WiFi.scanNetworks(true);
+  if (found != WIFI_SCAN_FAILED) {
+    do {
+      connectingTick();
+      found = WiFi.scanComplete();
+    } while (found < 0 && millis() - start_ms < config::kWifiScanTimeoutMs);
+  }
+  Serial.printf("WiFi scan: %d networks in %lu ms\n", found, millis() - start_ms);
+  for (int16_t i = 0; i < found; ++i) {
+    const int index = networks::find(WiFi.SSID(i).c_str());
+    if (index >= 0) {
+      rssi[index] = std::max(rssi[index], static_cast<int>(WiFi.RSSI(i)));
+    }
+  }
+  WiFi.scanDelete();
+}
+
+bool tryConnectWithUi(const networks::Network& network) {
+  Serial.printf("WiFi trying %s\n", network.ssid);
+  statusScreenConnectingBegin(network.ssid);
+  s_ap_not_found = false;
+  WiFi.setAutoReconnect(true);  // retries transient failures during the wait
+  WiFi.begin(network.ssid, network.password);
+
+  const unsigned long start_ms = millis();
+  while (millis() - start_ms < config::kWifiConnectAttemptMs) {
     if (wifiLinkUp()) {
       return true;
     }
-    bootButtonPollLongPress();
-    statusScreenConnectingTick();
-    delay(config::kWifiConnectingFrameMs);
+    if (s_ap_not_found) {
+      return false;  // do not wait out the timeout, try the next network
+    }
+    connectingTick();
   }
   return wifiLinkUp();
 }
 
-bool tryConnectWithUi(const String& ssid, const String& pass, bool show_ui) {
-  if (wifiLinkUp()) {
-    return true;
+/** Join the strongest saved network in range and switch to its location. */
+bool connectSavedNetwork() {
+  if (networks::count() == 0) {
+    return false;
   }
 
-  const char* ui_ssid = ssid.length() > 0 ? ssid.c_str() : "network";
-  if (show_ui) {
-    statusScreenConnectingBegin(ui_ssid);
-  }
+  // Keep rescanning for a while: after a power cut the router boots slower than
+  // this device does.
+  constexpr unsigned long kGiveUpMs =
+      config::kWifiConnectAttempts * config::kWifiConnectAttemptMs;
+  const unsigned long start_ms = millis();
+  restartSta();
+  do {
+    statusScreenConnectingBegin("network");
 
-  for (uint8_t attempt = 1; attempt <= config::kWifiConnectAttempts; ++attempt) {
-    if (attempt > 1) {
-      Serial.printf("WiFi connect retry %u/%u\n", attempt,
-                    config::kWifiConnectAttempts);
-      WiFi.disconnect(true);
-      WiFi.mode(WIFI_OFF);
-      delay(400);
+    int rssi[config::kMaxSavedNetworks];
+    size_t order[config::kMaxSavedNetworks];
+    scanSavedNetworks(rssi);
+    networks::connectOrder(rssi, order);
+
+    for (size_t i = 0; i < networks::count(); ++i) {
+      if (tryConnectWithUi(networks::at(order[i]))) {
+        onNetworkConnected();
+        return true;
+      }
+      restartSta();
     }
-
-    startStaConnect(ssid, pass);
-
-    if (waitForLinkWithUi(ui_ssid, config::kWifiConnectAttemptMs)) {
-      return true;
-    }
-  }
+  } while (millis() - start_ms < kGiveUpMs);
 
   return false;
-}
-
-bool connectSavedNetwork(bool show_ui) {
-  wifi_mode_t mode = WIFI_MODE_NULL;
-  if (esp_wifi_get_mode(&mode) != ESP_OK || mode == WIFI_MODE_NULL) {
-    WiFi.mode(WIFI_STA);
-    delay(50);
-  }
-
-  wifi_config_t conf = {};
-  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) {
-    return false;
-  }
-
-  if (conf.sta.ssid[0] == '\0') {
-    return false;
-  }
-
-  // ESP-IDF stores the SSID in a fixed 32-byte field. A maximum-length
-  // SSID has no room for a trailing NUL, so copy it to a larger buffer
-  // and explicitly terminate it before constructing an Arduino String.
-  char ssid_buf[sizeof(conf.sta.ssid) + 1] = {};
-  memcpy(ssid_buf, conf.sta.ssid, sizeof(conf.sta.ssid));
-  ssid_buf[sizeof(conf.sta.ssid)] = '\0';
-
-  char pass_buf[sizeof(conf.sta.password) + 1] = {};
-  memcpy(pass_buf, conf.sta.password, sizeof(conf.sta.password));
-  pass_buf[sizeof(conf.sta.password)] = '\0';
-
-  const String ssid(ssid_buf);
-  const String pass(pass_buf);
-
-  return tryConnectWithUi(ssid, pass, show_ui);
 }
 
 bool openConfigPortal() {
@@ -356,6 +509,7 @@ bool openConfigPortal() {
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   delay(50);
+  refreshPortalParamValues();
   statusScreenPortal();
   s_wm.setConfigPortalBlocking(false);
   s_wm.startConfigPortal(config::kPortalApName);
@@ -434,7 +588,7 @@ void wifiResetCredentialsAndReboot() {
 bool wifiReconnect() {
   initBootButton();
   Serial.println("WiFi reconnecting...");
-  return connectSavedNetwork(true);
+  return connectSavedNetwork();
 }
 
 void wifiLoop() {
@@ -478,6 +632,7 @@ bool wifiSetupConnect() {
     return false;
   }
 
+  importLegacyCredentials();
   Serial.println("Connecting to WiFi (portal opens if needed)...");
 
   if (wifiLinkUp()) {
@@ -487,7 +642,7 @@ bool wifiSetupConnect() {
     return true;
   }
 
-  if (storedWifiCredentials() && connectSavedNetwork(true)) {
+  if (connectSavedNetwork()) {
     WiFi.setAutoReconnect(true);
     Serial.printf("Connected: %s  IP %s\n", WiFi.SSID().c_str(),
                   WiFi.localIP().toString().c_str());
